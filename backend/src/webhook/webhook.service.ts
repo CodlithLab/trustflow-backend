@@ -32,6 +32,20 @@ interface WebhookPayload {
   dedupKey?: string;
 }
 
+/**
+ * Event type of the synthetic delivery check (#1105). It is only ever delivered to the
+ * standing synthetic endpoint, never to real subscribers, and that endpoint receives nothing
+ * else.
+ */
+export const SYNTHETIC_WEBHOOK_EVENT = 'synthetic.webhook_delivery';
+
+export interface SyntheticWebhookData {
+  /** Unique per check run, so a receipt can only confirm the run that sent it. */
+  token: string;
+  /** Epoch ms after which nobody is waiting for this event any more. */
+  expiresAt: number;
+}
+
 export interface WebhookEndpointConfig {
   url: string;
   secret?: string;
@@ -229,6 +243,7 @@ export async function validateWebhookUrl(urlString: string): Promise<void> {
 export class WebhookService implements BeforeApplicationShutdown {
   private readonly logger = new SanitizedLogger(WebhookService.name);
   private endpoints = new Map<string, StoredWebhookEndpoint>();
+  private syntheticEndpoint?: StoredWebhookEndpoint;
   private inFlightRequests = new Set<Promise<void>>();
   private isShuttingDown = false;
 
@@ -271,6 +286,27 @@ export class WebhookService implements BeforeApplicationShutdown {
     this.endpoints.delete(id);
   }
 
+  /**
+   * Sets the standing endpoint for synthetic delivery checks. The URL is not validated here:
+   * `deliver()` validates it like any other endpoint, so a blocked or unresolvable URL shows
+   * up as a failing check rather than an exception at startup.
+   */
+  setSyntheticEndpoint(endpoint: WebhookEndpointConfig): void {
+    // Held encrypted like registered endpoints (#1103); decrypted only at delivery.
+    this.syntheticEndpoint = {
+      encryptedUrl: encryptSecret(endpoint.url),
+      ...(endpoint.secret ? { encryptedSecret: encryptSecret(endpoint.secret) } : {}),
+    };
+  }
+
+  private endpointsFor(event: string, data: unknown): StoredWebhookEndpoint[] {
+    if (event !== SYNTHETIC_WEBHOOK_EVENT) return [...this.endpoints.values()];
+    // After an outage the queue may hold synthetic events whose check already failed. Drop
+    // them instead of spending delivery attempts on results nobody reads.
+    const expiresAt = (data as Partial<SyntheticWebhookData> | null)?.expiresAt ?? 0;
+    return this.syntheticEndpoint && expiresAt > Date.now() ? [this.syntheticEndpoint] : [];
+  }
+
   async dispatch(event: string, data: unknown, dedupKey?: string) {
     this.outboxService.sendWebhook(null, event, data, dedupKey);
   }
@@ -290,7 +326,7 @@ export class WebhookService implements BeforeApplicationShutdown {
     };
     // Re-validate each endpoint at dispatch time to protect against DNS rebinding
     const validEndpoints: WebhookEndpointConfig[] = [];
-    for (const stored of this.endpoints.values()) {
+    for (const stored of this.endpointsFor(event, data)) {
       const endpoint = this.decryptEndpoint(stored);
       try {
         await validateWebhookUrl(endpoint.url);
