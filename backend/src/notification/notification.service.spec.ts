@@ -245,4 +245,74 @@ describe('NotificationService', () => {
       ]);
     });
   });
+
+  describe('daily digest (#1102)', () => {
+    const event = (milestoneId: string) => ({
+      gigId: 'gig-1',
+      gigTitle: 'Logo design',
+      creator: 'GCREATOR',
+      milestoneId,
+      status: 'released',
+    });
+
+    it('excludes events that already had a real-time notification delivered', async () => {
+      jest.spyOn(service as any, 'sendEmail').mockResolvedValue(true);
+      jest.spyOn(service as any, 'sendPushNotification').mockResolvedValue(false);
+
+      await service.notifyMilestoneEvent('GUSER', event('m-realtime'));
+      service.recordMilestoneEvent('GUSER', event('m-digest-only'));
+
+      const digest = service.buildDailyDigest('GUSER');
+      expect(digest.events.map(e => e.data.milestoneId)).toEqual(['m-digest-only']);
+      expect(digest.alreadyNotifiedCount).toBe(1);
+    });
+
+    it('keeps an event in the digest when the real-time send did not reach the recipient', async () => {
+      jest.spyOn(service as any, 'sendEmail').mockResolvedValue(false);
+      jest.spyOn(service as any, 'sendPushNotification').mockResolvedValue(false);
+
+      await service.notifyMilestoneEvent('GUSER', event('m-failed'));
+
+      const digest = service.buildDailyDigest('GUSER');
+      expect(digest.events.map(e => e.data.milestoneId)).toEqual(['m-failed']);
+      expect(digest.alreadyNotifiedCount).toBe(0);
+    });
+
+    it('keeps an event in the digest when the recipient opted out of real-time milestone alerts', async () => {
+      service.updatePreferences('GUSER', { milestoneNotifications: false });
+
+      await service.notifyMilestoneEvent('GUSER', event('m-opted-out'));
+
+      expect(service.buildDailyDigest('GUSER').events).toHaveLength(1);
+    });
+
+    it('only covers events from the requested UTC day', () => {
+      service.recordMilestoneEvent('GUSER', event('m-yesterday'), new Date('2026-01-01T23:00:00Z'));
+      service.recordMilestoneEvent('GUSER', event('m-today'), new Date('2026-01-02T01:00:00Z'));
+
+      const digest = service.buildDailyDigest('GUSER', new Date('2026-01-02T12:00:00Z'));
+      expect(digest.date).toBe('2026-01-02');
+      expect(digest.events.map(e => e.data.milestoneId)).toEqual(['m-today']);
+    });
+
+    it('does not send a digest when every event was already notified in real time', async () => {
+      const sendEmail = jest.spyOn(service as any, 'sendEmail').mockResolvedValue(true);
+      jest.spyOn(service as any, 'sendPushNotification').mockResolvedValue(true);
+
+      await service.notifyMilestoneEvent('GUSER', event('m-1'));
+      sendEmail.mockClear();
+
+      await expect(service.sendDailyDigest('GUSER')).resolves.toBe(false);
+      expect(sendEmail).not.toHaveBeenCalled();
+    });
+
+    it('sends a digest listing only the un-notified events', async () => {
+      const sendEmail = jest.spyOn(service as any, 'sendEmail').mockResolvedValue(true);
+      service.recordMilestoneEvent('GUSER', event('m-new'));
+
+      await expect(service.sendDailyDigest('GUSER')).resolves.toBe(true);
+      const body = sendEmail.mock.calls[0][2] as string;
+      expect(body).toContain('m-new');
+    });
+  });
 });

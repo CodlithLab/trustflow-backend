@@ -21,6 +21,25 @@ export interface MilestoneNotificationData {
   message?: string;
 }
 
+/** A milestone event recorded for the daily digest (#1102). */
+export interface MilestoneDigestEntry {
+  data: MilestoneNotificationData;
+  occurredAt: string;
+  /** True once a real-time (email/push) notification was actually delivered for this event. */
+  realtimeNotified: boolean;
+}
+
+/** One recipient's daily summary (#1102). */
+export interface MilestoneDailyDigest {
+  address: string;
+  /** UTC calendar day the digest covers, `YYYY-MM-DD`. */
+  date: string;
+  /** Events that day the recipient has *not* already been told about in real time. */
+  events: MilestoneDigestEntry[];
+  /** How many of that day's events were left out because a real-time notification already went out. */
+  alreadyNotifiedCount: number;
+}
+
 export interface FailedNotificationDelivery {
   channel: 'email' | 'push';
   recipient: string;
@@ -52,6 +71,10 @@ export class NotificationService {
   /** Dead-letter record of deliveries that failed after retries (#931), newest last. */
   private readonly failedDeliveries: FailedNotificationDelivery[] = [];
   private static readonly MAX_FAILED_DELIVERIES = 1000;
+
+  /** Per-recipient milestone events feeding the daily digest (#1102), oldest first. */
+  private readonly milestoneEventLog = new Map<string, MilestoneDigestEntry[]>();
+  private static readonly MAX_DIGEST_ENTRIES_PER_ADDRESS = 500;
 
   constructor() {
     this.resendApiKey = process.env.RESEND_API_KEY || '';
@@ -306,6 +329,10 @@ export class NotificationService {
     data: MilestoneNotificationData,
   ): Promise<boolean> {
     const prefs = this.getPreferences(address);
+    // Every milestone event goes into the digest log; whether it is later listed in the
+    // digest depends on whether the real-time send below actually reached the recipient (#1102).
+    const entry = this.recordMilestoneEvent(address, data);
+
     // Short-circuit first before building templates (#932)
     if (!prefs.milestoneNotifications || (!prefs.emailEnabled && !prefs.pushEnabled)) {
       this.logger.debug(`Milestone notifications or channels disabled for ${address}; skipping template rendering`);
@@ -322,7 +349,97 @@ export class NotificationService {
     if (prefs.pushEnabled) {
       notified = (await this.sendPushNotification(address, subject, body)) || notified;
     }
+    entry.realtimeNotified = notified;
     return notified;
+  }
+
+  /**
+   * Records a milestone event for `address`'s daily digest without sending anything in real
+   * time (#1102). `notifyMilestoneEvent` calls this itself; call it directly for events that
+   * are digest-only.
+   */
+  recordMilestoneEvent(
+    address: string,
+    data: MilestoneNotificationData,
+    occurredAt: Date = new Date(),
+  ): MilestoneDigestEntry {
+    const entry: MilestoneDigestEntry = {
+      data,
+      occurredAt: occurredAt.toISOString(),
+      realtimeNotified: false,
+    };
+    const log = this.milestoneEventLog.get(address) ?? [];
+    log.push(entry);
+    if (log.length > NotificationService.MAX_DIGEST_ENTRIES_PER_ADDRESS) log.shift();
+    this.milestoneEventLog.set(address, log);
+    return entry;
+  }
+
+  /**
+   * Builds `address`'s daily digest for the UTC day containing `day` (#1102). Events that
+   * already had a real-time notification delivered are excluded — the recipient has already
+   * seen them — and only counted in `alreadyNotifiedCount`, so the digest summarises what's
+   * genuinely new instead of repeating instant alerts.
+   */
+  buildDailyDigest(address: string, day: Date = new Date()): MilestoneDailyDigest {
+    const date = day.toISOString().slice(0, 10);
+    const sameDay = (this.milestoneEventLog.get(address) ?? []).filter(
+      e => e.occurredAt.slice(0, 10) === date,
+    );
+    const events = sameDay.filter(e => !e.realtimeNotified);
+    return {
+      address,
+      date,
+      events,
+      alreadyNotifiedCount: sameDay.length - events.length,
+    };
+  }
+
+  /**
+   * Emails `address` its daily digest (#1102). Skipped when there's nothing new to report,
+   * including the case where every event that day was already notified in real time.
+   */
+  async sendDailyDigest(address: string, day: Date = new Date()): Promise<boolean> {
+    const prefs = this.getPreferences(address);
+    if (!prefs.emailEnabled) return false;
+
+    const digest = this.buildDailyDigest(address, day);
+    if (digest.events.length === 0) {
+      this.logger.debug(
+        `No un-notified milestone events for ${address} on ${digest.date}; skipping digest`,
+      );
+      return false;
+    }
+    return this.sendEmail(
+      address,
+      `Your TrustFlow daily summary for ${digest.date}`,
+      this.buildDigestEmailBody(digest),
+    );
+  }
+
+  private buildDigestEmailBody(digest: MilestoneDailyDigest): string {
+    const rows = digest.events
+      .map(
+        e => `    <tr><td style="padding: 8px; border: 1px solid #ddd;">${e.data.gigTitle}</td>
+        <td style="padding: 8px; border: 1px solid #ddd;">${e.data.milestoneId}</td>
+        <td style="padding: 8px; border: 1px solid #ddd;">${e.data.status}</td></tr>`,
+      )
+      .join('\n');
+    return `
+<!DOCTYPE html>
+<html>
+<body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+  <h2 style="color: #27ae60;">Daily Summary — ${digest.date}</h2>
+  <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
+${rows}
+  </table>
+  ${
+    digest.alreadyNotifiedCount > 0
+      ? `<p>${digest.alreadyNotifiedCount} other update(s) today were already sent to you in real time.</p>`
+      : ''
+  }
+</body>
+</html>`;
   }
 
   /**

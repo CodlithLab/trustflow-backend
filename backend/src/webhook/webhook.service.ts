@@ -10,6 +10,7 @@ import { withRetry, isRetryable } from './retry.helper';
 import { OutboxService } from '../outbox/outbox.service';
 import { forwardRef, Inject } from '@nestjs/common';
 import { config } from '../config/env.config';
+import { decryptSecret, encryptSecret } from '../common/crypto/secret-cipher';
 
 /** Base backoff between webhook delivery attempts; doubles per attempt. */
 const WEBHOOK_RETRY_BASE_DELAY_MS = 1000;
@@ -34,6 +35,16 @@ interface WebhookPayload {
 export interface WebhookEndpointConfig {
   url: string;
   secret?: string;
+}
+
+/**
+ * How a registered endpoint is held at rest (#1103): the URL (a bearer credential for
+ * Slack/Discord-style alert channels) and the signing secret are both encrypted, and only
+ * decrypted for the duration of a delivery.
+ */
+interface StoredWebhookEndpoint {
+  encryptedUrl: string;
+  encryptedSecret?: string;
 }
 
 /**
@@ -217,7 +228,7 @@ export async function validateWebhookUrl(urlString: string): Promise<void> {
 @Injectable()
 export class WebhookService implements BeforeApplicationShutdown {
   private readonly logger = new SanitizedLogger(WebhookService.name);
-  private endpoints = new Map<string, WebhookEndpointConfig>();
+  private endpoints = new Map<string, StoredWebhookEndpoint>();
   private inFlightRequests = new Set<Promise<void>>();
   private isShuttingDown = false;
 
@@ -241,8 +252,19 @@ export class WebhookService implements BeforeApplicationShutdown {
   async register(id: string, url: string, secret?: string): Promise<string> {
     await validateWebhookUrl(url);
     const signingSecret = secret ?? generateWebhookSecret();
-    this.endpoints.set(id, { url, secret: signingSecret });
+    this.endpoints.set(id, {
+      encryptedUrl: encryptSecret(url),
+      encryptedSecret: encryptSecret(signingSecret),
+    });
     return signingSecret;
+  }
+
+  /** Decrypts a stored endpoint for delivery — plaintext only ever lives on the call stack. */
+  private decryptEndpoint(stored: StoredWebhookEndpoint): WebhookEndpointConfig {
+    return {
+      url: decryptSecret(stored.encryptedUrl),
+      ...(stored.encryptedSecret ? { secret: decryptSecret(stored.encryptedSecret) } : {}),
+    };
   }
 
   unregister(id: string) {
@@ -268,7 +290,8 @@ export class WebhookService implements BeforeApplicationShutdown {
     };
     // Re-validate each endpoint at dispatch time to protect against DNS rebinding
     const validEndpoints: WebhookEndpointConfig[] = [];
-    for (const endpoint of this.endpoints.values()) {
+    for (const stored of this.endpoints.values()) {
+      const endpoint = this.decryptEndpoint(stored);
       try {
         await validateWebhookUrl(endpoint.url);
         validEndpoints.push(endpoint);
