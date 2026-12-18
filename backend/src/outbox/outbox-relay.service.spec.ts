@@ -17,6 +17,7 @@ function event(overrides: Partial<OutboxEvent> = {}): OutboxEvent {
     aggregateType: 'gig',
     aggregateId: 'gig-1',
     payload: { ok: true },
+    schemaVersion: 1,
     status: 'processing',
     attempts: 0,
     nextAttemptAt: 0,
