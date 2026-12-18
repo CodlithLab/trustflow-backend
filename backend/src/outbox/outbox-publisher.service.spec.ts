@@ -16,6 +16,7 @@ const EVENT: OutboxEvent = {
   aggregateType: 'gig',
   aggregateId: 'gig-1',
   payload: {},
+  schemaVersion: 1,
   status: 'processing',
   attempts: 0,
   nextAttemptAt: 0,

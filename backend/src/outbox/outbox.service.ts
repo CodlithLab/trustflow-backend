@@ -108,6 +108,7 @@ export class OutboxService {
       aggregateType,
       aggregateId,
       payload,
+      schemaVersion: 1,
       status: 'pending',
       attempts: 0,
       nextAttemptAt: Date.now(),
@@ -359,9 +360,14 @@ export class OutboxService {
     if (this.redis) {
       const raw = await this.redis.get(this.eventKey(id));
       if (!raw) return undefined;
-      return JSON.parse(raw) as OutboxEvent;
+      const parsed = JSON.parse(raw) as OutboxEvent;
+      // Default schemaVersion for rows written before #1110 was fixed.
+      if (parsed.schemaVersion == null) parsed.schemaVersion = 1;
+      return parsed;
     }
-    return this.memory.get(id);
+    const event = this.memory.get(id);
+    if (event != null && event.schemaVersion == null) event.schemaVersion = 1;
+    return event;
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -549,7 +555,10 @@ export class OutboxService {
         this.logger.warn(`Outbox event body missing for id ${ids[i]}: ${err ?? 'null'}`);
         continue;
       }
-      events.push(JSON.parse(raw as string) as OutboxEvent);
+      const parsed = JSON.parse(raw as string) as OutboxEvent;
+      // Default schemaVersion for rows written before #1110 was fixed.
+      if (parsed.schemaVersion == null) parsed.schemaVersion = 1;
+      events.push(parsed);
     }
     return events;
   }

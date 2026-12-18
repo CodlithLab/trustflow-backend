@@ -34,6 +34,31 @@ describe('OutboxService — core API (in-memory fallback)', () => {
       const found = await service.findById(event.id);
       expect(found).toEqual(event);
     });
+
+    it('records schemaVersion 1 on every new event (#1110)', async () => {
+      const event = service.create('gig.created', 'gig', 'gig-1', { id: 'gig-1' });
+      expect(event.schemaVersion).toBe(1);
+
+      await service.append(event);
+      const found = await service.findById(event.id);
+      expect(found?.schemaVersion).toBe(1);
+    });
+
+    it('defaults schemaVersion to 1 when reading a legacy row that has no schemaVersion (#1110)', async () => {
+      const event = service.create('gig.created', 'gig', 'gig-1', {});
+      await service.append(event);
+
+      // Simulate a legacy row written before the schemaVersion field existed.
+      const legacyEvent = { ...event } as Record<string, unknown>;
+      delete legacyEvent['schemaVersion'];
+      (service as unknown as { memory: Map<string, OutboxEvent> }).memory.set(
+        event.id,
+        legacyEvent as unknown as OutboxEvent,
+      );
+
+      const found = await service.findById(event.id);
+      expect(found?.schemaVersion).toBe(1);
+    });
   });
 
   describe('claimDue', () => {
