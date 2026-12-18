@@ -432,6 +432,25 @@ describe('WebhookService', () => {
       );
       sendSpy.mockRestore();
     });
+
+    it('holds the synthetic check endpoint encrypted and decrypts it only for delivery', async () => {
+      const sendSpy = jest.spyOn(service as any, 'send').mockResolvedValue(undefined);
+      service.setSyntheticEndpoint({ url: ALERT_URL, secret: SECRET });
+
+      const stored = JSON.stringify((service as any).syntheticEndpoint);
+      expect(stored).not.toContain('very-secret-token');
+      expect(stored).not.toContain(SECRET);
+      expect(stored).toContain('enc:v1:');
+
+      await service.deliver('synthetic.webhook_delivery', { token: 't', expiresAt: Date.now() + 60_000 });
+
+      expect(sendSpy).toHaveBeenCalledWith(
+        ALERT_URL,
+        expect.objectContaining({ event: 'synthetic.webhook_delivery' }),
+        SECRET,
+      );
+      sendSpy.mockRestore();
+    });
   });
 
   // ─── sendWithRetry() / retry behaviour ────────────────────────────────────
